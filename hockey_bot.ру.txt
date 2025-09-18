@@ -1,0 +1,219 @@
+```python
+     import sys
+     import traceback
+     try:
+         from telegram import Update
+         from telegram.ext import Application, CommandHandler, ContextTypes
+         import pandas as pd
+         import os
+         import logging
+         import re
+         import numpy as np
+     except ImportError as e:
+         print(f"Ошибка импорта: {e}")
+         print("Установи библиотеки: pip install python-telegram-bot==20.7 pandas openpyxl")
+         input("Нажмите Enter, чтобы закрыть...")
+         sys.exit(1)
+
+     logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
+     logger = logging.getLogger(__name__)
+
+     logger.info("Скрипт начинает выполнение")
+     logger.info(f"Версия Python: {sys.version}")
+     logger.info(f"Путь к скрипту: {os.path.abspath(__file__)}")
+
+     TOKEN = "8267212013:AAGxoWXAbH6ve0QIFx_KIGm37DRRlMFBzcM"
+     EXCEL_PATH = "/home/Michail77/statistika.xlsx"  # Путь на PythonAnywhere
+
+     logger.info(f"Проверяем Excel: {EXCEL_PATH}")
+     if not os.path.exists(EXCEL_PATH):
+         logger.error(f"Файл не найден: {EXCEL_PATH}")
+         print(f"Ошибка: Файл {EXCEL_PATH} не существует")
+         input("Нажмите Enter...")
+         sys.exit(1)
+
+     try:
+         df_test = pd.read_excel(EXCEL_PATH)
+         logger.info(f"Столбцы в Excel: {df_test.columns.tolist()}")
+         logger.info(f"Количество строк: {len(df_test)}")
+     except Exception as e:
+         logger.error(f"Ошибка чтения Excel: {e}")
+         print(f"Ошибка чтения Excel: {e}")
+         sys.exit(1)
+
+     def calculate_stats(df):
+         player_stats = {}
+         head_to_head = {}
+         invalid = 0
+         for _, row in df.iterrows():
+             p1 = str(row["Игрок 1"]).strip()
+             p2 = str(row["Игрок 2"]).strip()
+             score_str = str(row["итог матча"]).strip()
+
+             if pd.isna(row["итог матча"]) or score_str.lower() in ['nan', 'none', '', 'n/a']:
+                 invalid += 1
+                 continue
+
+             score_match = re.match(r'(\d+):(\d+)', score_str)
+             if not score_match:
+                 logger.warning(f"Плохой формат счёта: {score_str}")
+                 invalid += 1
+                 continue
+
+             score1, score2 = int(score_match.group(1)), int(score_match.group(2))
+
+             for team in [p1, p2]:
+                 if team not in player_stats:
+                     player_stats[team] = {'wins': 0, 'total': 0, 'goals_for': 0, 'goals_against': 0}
+
+             player_stats[p1]['total'] += 1
+             player_stats[p1]['goals_for'] += score1
+             player_stats[p1]['goals_against'] += score2
+             player_stats[p2]['total'] += 1
+             player_stats[p2]['goals_for'] += score2
+             player_stats[p2]['goals_against'] += score1
+
+             if score1 > score2:
+                 player_stats[p1]['wins'] += 1
+             elif score2 > score1:
+                 player_stats[p2]['wins'] += 1
+
+             key = tuple(sorted([p1, p2]))
+             if key not in head_to_head:
+                 head_to_head[key] = {'p1': p1, 'p2': p2, 'p1_wins': 0, 'p2_wins': 0, 'total': 0, 'draws': 0}
+             head_to_head[key]['total'] += 1
+             if score1 > score2:
+                 head_to_head[key]['p1_wins'] += 1
+             elif score2 > score1:
+                 head_to_head[key]['p2_wins'] += 1
+             else:
+                 head_to_head[key]['draws'] += 1
+
+         for team in player_stats:
+             stats = player_stats[team]
+             if stats['total'] > 0:
+                 stats['win_rate'] = (stats['wins'] / stats['total']) * 100
+                 stats['avg_goals_for'] = stats['goals_for'] / stats['total']
+                 stats['avg_goals_against'] = stats['goals_against'] / stats['total']
+                 stats['goal_diff'] = stats['avg_goals_for'] - stats['avg_goals_against']
+             else:
+                 stats['win_rate'] = 0
+                 stats['avg_goals_for'] = 0
+                 stats['avg_goals_against'] = 0
+                 stats['goal_diff'] = 0
+logger.info(f"Статистика: {len(player_stats)} команд, обработано {len(df) - invalid} строк, пропущено {invalid}")
+         return player_stats, head_to_head
+
+     async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+         logger.info(f"/start от {update.message.from_user.id}")
+         await update.message.reply_text(
+             "👋 Бот для ставок на хоккей NHL!\n"
+             "Команда: /predict <Команда1 (Ник1)> vs <Команда2 (Ник2)>\n"
+             "Пример: /predict Лос-Анджелес (KURT COBAIN) vs Калгари (MACHETE)\n"
+             "/test - проверка."
+         )
+
+     async def test(update: Update, context: ContextTypes.DEFAULT_TYPE):
+         logger.info(f"/test от {update.message.from_user.id}")
+         try:
+             df = pd.read_excel(EXCEL_PATH)
+             valid_rows = len(df.dropna(subset=['итог матча']))
+             await update.message.reply_text(f"✅ Тест OK! Загружено {len(df)} строк, валидных матчей: {valid_rows}.")
+         except Exception as e:
+             logger.error(f"Ошибка теста: {e}")
+             await update.message.reply_text(f"❌ Ошибка чтения Excel: {str(e)}")
+
+     async def predict(update: Update, context: ContextTypes.DEFAULT_TYPE):
+         logger.info(f"/predict от {update.message.from_user.id}")
+         try:
+             df = pd.read_excel(EXCEL_PATH)
+             required = ["Игрок 1", "Игрок 2", "итог матча"]
+             if not all(col in df.columns for col in required):
+                 await update.message.reply_text(f"❌ В Excel нет столбцов: {required}")
+                 return
+             if df.empty:
+                 await update.message.reply_text("❌ Excel пуст.")
+                 return
+
+             text = update.message.text
+             match = re.search(r'/predict\s+(.+?\s*$$ [^)]+ $$)\s+vs\s+(.+?\s*$$ [^)]+ $$)', text, re.IGNORECASE | re.DOTALL)
+             if not match:
+                 await update.message.reply_text(
+                     "❌ Неправильный формат!\n"
+                     "Правильно: /predict Лос-Анджелес (KURT COBAIN) vs Калгари (MACHETE)"
+                 )
+                 return
+
+             team1 = match.group(1).strip()
+             team2 = match.group(2).strip()
+             logger.info(f"Анализ матча: {team1} vs {team2}")
+
+             player_stats, h2h = calculate_stats(df)
+
+             if team1 not in player_stats or team2 not in player_stats:
+                 missing = []
+                 if team1 not in player_stats:
+                     missing.append(team1)
+                 if team2 not in player_stats:
+                     missing.append(team2)
+                 await update.message.reply_text(f"❌ Нет данных по: {', '.join(missing)}")
+                 return
+
+             stats1 = player_stats[team1]
+             stats2 = player_stats[team2]
+
+             key = tuple(sorted([team1, team2]))
+             h2h_text = "Очных матчей нет.\n"
+             h2h_winner = None
+             if key in h2h:
+                 h = h2h[key]
+                 p1_wins = h['p1_wins'] if h['p1'] == team1 else h['p2_wins']
+                 p2_wins = h['p2_wins'] if h['p1'] == team1 else h['p1_wins']
+                 draws = h['draws']
+                 h2h_text = f"Очные: {team1} {p1_wins} - {p2_wins} {team2} (ничьи: {draws}, всего: {h['total']})\n"
+                 if h['total'] > 0:
+                     if p1_wins / h['total'] > 0.6:
+                         h2h_winner = team1
+                     elif p2_wins / h['total'] > 0.6:
+                         h2h_winner = team2
+
+             wr_diff = stats1['win_rate'] - stats2['win_rate']
+             gd_diff = stats1['goal_diff'] - stats2['goal_diff']
+             if h2h_winner:
+                 rec = f"Ставь на {h2h_winner}! (лидер в очных)"
+             elif wr_diff > 5 and gd_diff > 0.5:
+                 rec = f"Ставь на {team1}! (лучший win rate + голы)"
+             elif wr_diff < -5 and gd_diff < -0.5:
+                 rec = f"Ставь на {team2}! (лучший win rate + голы)"
+             else:
+                 rec = "Равные шансы! Рискуй с умом."
+
+             response = (
+f"📊 Анализ {team1} vs {team2}:\n\n"
+                 f"{h2h_text}"
+                 f"📈 {team1}:\n"
+                 f"• Побед: {stats1['wins']}/{stats1['total']} ({stats1['win_rate']:.1f}%)\n"
+                 f"• Голы: {stats1['avg_goals_for']:.1f} заб / {stats1['avg_goals_against']:.1f} проп (разница: {stats1['goal_diff']:.1f})\n\n"
+                 f"📈 {team2}:\n"
+                 f"• Побед: {stats2['wins']}/{stats2['total']} ({stats2['win_rate']:.1f}%)\n"
+                 f"• Голы: {stats2['avg_goals_for']:.1f} заб / {stats2['avg_goals_against']:.1f} проп (разница: {stats2['goal_diff']:.1f})\n\n"
+                 f"🎯 {rec}"
+             )
+             await update.message.reply_text(response)
+
+         except Exception as e:
+             logger.error(f"Ошибка /predict: {e}\n{traceback.format_exc()}")
+             await update.message.reply_text(f"❌ Ошибка: {str(e)}. Проверь никнеймы и Excel.")
+
+     def main():
+         application = Application.builder().token(TOKEN).build()
+         application.add_handler(CommandHandler("start", start))
+         application.add_handler(CommandHandler("test", test))
+         application.add_handler(CommandHandler("predict", predict))
+         logger.info("🚀 Бот запущен!")
+         application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+     if name == "__main__":
+         logger.info("Скрипт запущен напрямую")
+         logger.info("Запускаем бота...")
+         main()
